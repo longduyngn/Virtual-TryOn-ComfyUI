@@ -1,0 +1,176 @@
+{
+  "10": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux-2-klein-4b-fp8.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "11": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen_3_4b_fp8_mixed.safetensors",
+      "type": "flux2",
+      "device": "default"
+    }
+  },
+  "12": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    }
+  },
+  "20": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "mau.jpg"
+    }
+  },
+  "21": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["20", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0,
+      "resolution_steps": 16
+    }
+  },
+  "22": {
+    "class_type": "GetImageSize",
+    "inputs": {
+      "image": ["21", 0]
+    }
+  },
+  "23": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": ["21", 0],
+      "vae": ["12", 0]
+    }
+  },
+  "24": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ao1.jpg"
+    }
+  },
+  "25": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "image": ["24", 0],
+      "upscale_method": "lanczos",
+      "megapixels": 1.0,
+      "resolution_steps": 16
+    }
+  },
+  "26": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": ["25", 0],
+      "vae": ["12", 0]
+    }
+  },
+  "30": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["11", 0],
+      "text": "Virtual try-on: Dress the person shown in first image in the exact garment shown in image 2. Keep the person's face, hair, glasses, body pose, hand placement, expression, lighting, camera angle, and original background from first image completely unchanged. Transfer the garment's exact color, pattern, collar, sleeves, fabric texture, and silhouette from image 2 so it fits naturally with realistic draping and clean sharp seams."
+    }
+  },
+  "31": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["11", 0],
+      "text": ""
+    }
+  },
+  "32": {
+    "class_type": "ReferenceLatent",
+    "inputs": {
+      "conditioning": ["30", 0],
+      "latent": ["23", 0]
+    }
+  },
+  "33": {
+    "class_type": "ReferenceLatent",
+    "inputs": {
+      "conditioning": ["32", 0],
+      "latent": ["26", 0]
+    }
+  },
+  "34": {
+    "class_type": "ReferenceLatent",
+    "inputs": {
+      "conditioning": ["31", 0],
+      "latent": ["23", 0]
+    }
+  },
+  "35": {
+    "class_type": "ReferenceLatent",
+    "inputs": {
+      "conditioning": ["34", 0],
+      "latent": ["26", 0]
+    }
+  },
+  "40": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 42
+    }
+  },
+  "41": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    }
+  },
+  "42": {
+    "class_type": "Flux2Scheduler",
+    "inputs": {
+      "steps": 4,
+      "width": ["22", 0],
+      "height": ["22", 1]
+    }
+  },
+  "43": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": ["22", 0],
+      "height": ["22", 1],
+      "batch_size": 1
+    }
+  },
+  "44": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "model": ["10", 0],
+      "positive": ["33", 0],
+      "negative": ["35", 0],
+      "cfg": 1.0
+    }
+  },
+  "45": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": ["40", 0],
+      "guider": ["44", 0],
+      "sampler": ["41", 0],
+      "sigmas": ["42", 0],
+      "latent_image": ["43", 0]
+    }
+  },
+  "46": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["45", 0],
+      "vae": ["12", 0]
+    }
+  },
+  "47": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["46", 0],
+      "filename_prefix": "flux2_klein_tryon"
+    }
+  }
+}

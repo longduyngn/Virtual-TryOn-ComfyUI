@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Kaggle & local runner for ComfyUI + FastAPI Virtual Try-On + Cloudflare Tunnels."""
+"""Kaggle & local runner for FLUX.2 [klein] ComfyUI + FastAPI Virtual Try-On + Cloudflare Tunnels."""
 
+import argparse
+import json
 import os
 import re
 import shutil
@@ -12,14 +14,10 @@ from typing import Optional
 
 import requests
 
-REPO_DIR = Path(__file__).resolve().parent
+from download_models import download_variant
+from model_registry import ALL_KNOWN_MODEL_FILES, DEFAULT_VARIANT, FLUX2_KLEIN_VARIANTS, resolve_pair
 
-QWEN_MODELS = [
-    ("diffusion_models", "qwen_image_edit_2509_fp8_e4m3fn.safetensors"),
-    ("text_encoders", "qwen_2.5_vl_7b_fp8_scaled.safetensors"),
-    ("vae", "qwen_image_vae.safetensors"),
-    ("loras", "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"),
-]
+REPO_DIR = Path(__file__).resolve().parent
 
 
 def run_cmd(args: list[str], cwd: Optional[Path] = None) -> int:
@@ -42,32 +40,79 @@ def run_cmd(args: list[str], cwd: Optional[Path] = None) -> int:
     return code
 
 
-def link_models(comfy_dir: Path, input_root: Path) -> None:
-    """Recursively scan input_root for Qwen models and symlink them into ComfyUI."""
-    if not input_root.exists():
-        print(f"Note: {input_root} does not exist. Skipping Kaggle dataset symlink.")
-        return
+def link_models(comfy_dir: Path, search_roots: list[Path]) -> dict[str, list[str]]:
+    """Scan search_roots for FLUX.2 Klein models and symlink them into ComfyUI/models."""
+    linked: dict[str, list[str]] = {
+        "diffusion_models": [],
+        "text_encoders": [],
+        "vae": [],
+    }
 
-    print(f"Scanning {input_root} for Qwen-Image-Edit models...")
-    for folder, filename in QWEN_MODELS:
+    existing_roots = [r for r in search_roots if r.exists()]
+    if not existing_roots:
+        print("No local or Kaggle input model directories found yet.")
+        return linked
+
+    print(f"Scanning for FLUX.2 Klein models in: {[str(r) for r in existing_roots]}")
+    for folder, filename in ALL_KNOWN_MODEL_FILES:
         target_dir = comfy_dir / "models" / folder
         target_dir.mkdir(parents=True, exist_ok=True)
         target_path = target_dir / filename
 
-        found_src = next((p for p in input_root.glob(f"**/{filename}") if p.is_file()), None)
-        if not found_src:
-            # Also check local repo qwen_models fallback
-            local_fallback = REPO_DIR / "qwen_models" / folder / filename
-            if local_fallback.is_file():
-                found_src = local_fallback
+        found_src = None
+        for root in existing_roots:
+            found_src = next((p for p in root.glob(f"**/{filename}") if p.is_file()), None)
+            if found_src:
+                break
 
         if found_src:
             if target_path.is_symlink() or target_path.exists():
                 target_path.unlink()
             os.symlink(str(found_src), str(target_path))
-            print(f"Linked {filename} -> {found_src}")
-        else:
-            print(f"Warning: {filename} not found in {input_root}")
+            print(f"Linked {folder}/{filename} -> {found_src}")
+            if folder in linked:
+                linked[folder].append(filename)
+        elif target_path.is_file():
+            if folder in linked:
+                linked[folder].append(filename)
+
+    return linked
+
+
+def has_complete_pair(linked: dict[str, list[str]]) -> Optional[dict[str, object]]:
+    """Return resolved pair if at least one valid (UNet, Qwen3 encoder, VAE) tuple exists."""
+    try:
+        return resolve_pair(
+            available_unets=linked.get("diffusion_models", []),
+            available_clips=linked.get("text_encoders", []),
+            available_vaes=linked.get("vae", []),
+        )
+    except ValueError:
+        return None
+
+
+def patch_ui_workflow_defaults(workflow_path: Path, pair: dict[str, object]) -> None:
+    """Update nodes 10, 11, 12, 42, 44 in UI workflow JSON to match detected model pair."""
+    with workflow_path.open("r", encoding="utf-8") as f:
+        wf = json.load(f)
+
+    for node in wf.get("nodes", []):
+        nid = node.get("id")
+        if nid == 10:
+            node["widgets_values"] = [pair["unet_name"], "default"]
+        elif nid == 11:
+            node["widgets_values"] = [pair["clip_name"], "flux2", "default"]
+        elif nid == 12:
+            node["widgets_values"] = [pair["vae_name"]]
+        elif nid == 42:
+            vals = node.get("widgets_values", [4, 1024, 1024])
+            vals[0] = pair["default_steps"]
+            node["widgets_values"] = vals
+        elif nid == 44:
+            node["widgets_values"] = [pair["default_cfg"]]
+
+    with workflow_path.open("w", encoding="utf-8") as f:
+        json.dump(wf, f, indent=2, ensure_ascii=False)
 
 
 def wait_for_http(url: str, timeout: int = 180) -> bool:
@@ -127,58 +172,89 @@ def start_cloudflared_tunnel(
     return proc, tunnel_url
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run FLUX.2 Klein ComfyUI + FastAPI + Cloudflare Tunnels.")
+    parser.add_argument(
+        "--variant",
+        type=str,
+        choices=list(FLUX2_KLEIN_VARIANTS.keys()),
+        default=DEFAULT_VARIANT,
+        help=f"Fallback variant to download if no complete model pair is found (default: {DEFAULT_VARIANT})",
+    )
+    parser.add_argument(
+        "--no-auto-download",
+        action="store_true",
+        help="Do not automatically download models if missing from /kaggle/input or local folder.",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
-    print("=== Virtual Try-On Kaggle Runner (ComfyUI + FastAPI + Cloudflare) ===")
+    args = parse_args()
+    print("=== Virtual Try-On Kaggle Runner (FLUX.2 Klein + FastAPI + Cloudflare) ===")
     is_kaggle = os.path.exists("/kaggle/working")
     working_dir = Path("/kaggle/working") if is_kaggle else REPO_DIR
     comfy_dir = working_dir / "ComfyUI"
 
-    # 1. Clone ComfyUI & custom nodes
+    # 1. Clone or update ComfyUI (latest master required for FLUX.2 Klein nodes)
     if not comfy_dir.exists():
         run_cmd(["git", "clone", "https://github.com/comfyanonymous/ComfyUI.git"], cwd=working_dir)
-
-    custom_nodes_dir = comfy_dir / "custom_nodes"
-    edit_utils_dir = custom_nodes_dir / "ComfyUI-EditUtils"
-    if not edit_utils_dir.exists():
-        run_cmd(["git", "clone", "https://github.com/lrzjason/ComfyUI-EditUtils.git"], cwd=custom_nodes_dir)
+    else:
+        print("Updating existing ComfyUI installation for latest FLUX.2 nodes...")
+        run_cmd(["git", "pull", "--ff-only"], cwd=comfy_dir)
 
     # 2. Install dependencies
     run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], cwd=comfy_dir)
     run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", str(REPO_DIR / "requirements.txt")])
-    run_cmd([
-        sys.executable, "-m", "pip", "install", "-q",
-        "transformers>=4.45.0", "accelerate", "qwen-vl-utils", "einops", "diffusers",
-    ])
+    run_cmd([sys.executable, "-m", "pip", "install", "-q", "accelerate", "sentencepiece", "safetensors"])
 
-    # 3. Copy sample assets & default UI workflow from repo
+    # 3. Scan & symlink models (auto-download default klein-4b-fp8 if missing)
+    search_roots = [
+        Path("/kaggle/input"),
+        working_dir / "flux2_models",
+        REPO_DIR / "flux2_models",
+    ]
+    linked = link_models(comfy_dir, search_roots)
+    active_pair = has_complete_pair(linked)
+
+    if active_pair is None and not args.no_auto_download:
+        print(f"No complete FLUX.2 Klein model pair found. Auto-downloading '{args.variant}'...")
+        download_variant(variant=args.variant, base_dir=working_dir / "flux2_models")
+        linked = link_models(comfy_dir, search_roots)
+        active_pair = has_complete_pair(linked)
+
+    if active_pair is None:
+        print("Warning: No complete FLUX.2 Klein (UNet + Qwen3 + VAE) pair available yet.")
+    else:
+        print(
+            f"Active default model pair: UNet={active_pair['unet_name']} | "
+            f"CLIP={active_pair['clip_name']} | VAE={active_pair['vae_name']}"
+        )
+
+    # 4. Copy sample assets & clean UI workflow from repo
     comfy_input_dir = comfy_dir / "input"
     comfy_input_dir.mkdir(parents=True, exist_ok=True)
     for asset in (REPO_DIR / "assets").glob("*"):
         if asset.is_file():
             shutil.copy2(asset, comfy_input_dir / asset.name)
 
-    from PIL import Image
-    black_path = comfy_input_dir / "black.png"
-    if not black_path.exists():
-        Image.new("RGB", (1024, 1024), color="black").save(black_path)
-
     user_workflows_dir = comfy_dir / "user" / "default" / "workflows"
     user_workflows_dir.mkdir(parents=True, exist_ok=True)
-    ui_workflow = REPO_DIR / "workflows" / "Virtual_TryOn.json"
+    ui_workflow = REPO_DIR / "workflows" / "Flux2_Klein_TryOn_UI.json"
     if ui_workflow.exists():
-        shutil.copy2(ui_workflow, user_workflows_dir / "Virtual_TryOn.json")
-        shutil.copy2(ui_workflow, user_workflows_dir / "default.json")
-
-    # 4. Symlink models
-    link_models(comfy_dir, Path("/kaggle/input"))
+        dst_ui = user_workflows_dir / "Flux2_Klein_TryOn_UI.json"
+        dst_default = user_workflows_dir / "default.json"
+        shutil.copy2(ui_workflow, dst_ui)
+        shutil.copy2(ui_workflow, dst_default)
+        if active_pair is not None:
+            patch_ui_workflow_defaults(dst_ui, active_pair)
+            patch_ui_workflow_defaults(dst_default, active_pair)
 
     # 5. Start ComfyUI backend
     comfy_cmd = [
         sys.executable, "main.py",
         "--listen", "127.0.0.1",
         "--port", "8188",
-        "--fp8_e4m3fn-text-enc",
-        "--fp8_e4m3fn-unet",
         "--enable-cors-header", "*",
     ]
     print("Starting ComfyUI server on http://127.0.0.1:8188 ...")
@@ -199,7 +275,7 @@ def main() -> None:
     )
     wait_for_http("http://127.0.0.1:8000/health", timeout=30)
 
-    # 7. Start Cloudflare Tunnels for both API & ComfyUI Web UI
+    # 7. Start Cloudflare Tunnels for both ComfyUI Web UI & FastAPI
     cf_binary = ensure_cloudflared(working_dir)
     ui_tunnel_proc, ui_url = start_cloudflared_tunnel(
         cf_binary, "http://127.0.0.1:8188", working_dir / "cloudflared_ui.log"
@@ -208,12 +284,13 @@ def main() -> None:
         cf_binary, "http://127.0.0.1:8000", working_dir / "cloudflared_api.log"
     )
 
-    print("\n" + "=" * 70)
-    print("VIRTUAL TRY-ON SERVICES ARE RUNNING")
+    print("\n" + "=" * 72)
+    print("FLUX.2 KLEIN VIRTUAL TRY-ON SERVICES ARE RUNNING")
     print(f"  ComfyUI Web UI : {ui_url or 'Failed (check cloudflared_ui.log)'}")
     print(f"  Try-On API URL : {api_url or 'Failed (check cloudflared_api.log)'}")
     if api_url:
         print(f"  Swagger Docs   : {api_url}/docs")
+        print(f"  Models Info    : {api_url}/models")
         print("\nExample API call (returns result.png):")
         print(
             f'  curl -X POST "{api_url}/tryon" '
@@ -221,7 +298,7 @@ def main() -> None:
             '-F "garment_image=@assets/ao1.jpg" '
             '--output result.png'
         )
-    print("=" * 70 + "\n")
+    print("=" * 72 + "\n")
 
     try:
         comfy_proc.wait()

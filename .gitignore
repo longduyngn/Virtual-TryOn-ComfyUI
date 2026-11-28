@@ -1,5 +1,7 @@
 # Models & heavy directories
 qwen_models/
+flux2_models/
+models/
 ComfyUI/
 temp_inputs/
 outputs/

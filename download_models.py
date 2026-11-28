@@ -1,162 +1,142 @@
 #!/usr/bin/env python3
-import os
-import sys
+"""Download FLUX.2 [klein] 4B & family models for ComfyUI Virtual Try-On."""
+
 import argparse
+import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Optional
 
-# Try to import huggingface_hub
+from model_registry import DEFAULT_VARIANT, FLUX2_KLEIN_VARIANTS
+
 try:
-    from huggingface_hub import hf_hub_download, login, snapshot_download
+    from huggingface_hub import hf_hub_download, login
 except ImportError:
-    print("Installing huggingface_hub package...")
-    import subprocess
-    subprocess.run([sys.executable, "-m", "pip", "install", "huggingface_hub"])
-    from huggingface_hub import hf_hub_download, login, snapshot_download
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"])
+    from huggingface_hub import hf_hub_download, login
 
-# Define Qwen models to download
-QWEN_MODELS = [
-    {
-        "repo_id": "Comfy-Org/Qwen-Image-Edit_ComfyUI",
-        "filename": "split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors",
-        "folder": "diffusion_models",
-        "name": "qwen_image_edit_2509_fp8_e4m3fn.safetensors"
-    },
-    {
-        "repo_id": "Comfy-Org/Qwen-Image_ComfyUI",
-        "filename": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
-        "folder": "text_encoders",
-        "name": "qwen_2.5_vl_7b_fp8_scaled.safetensors"
-    },
-    {
-        "repo_id": "Comfy-Org/Qwen-Image_ComfyUI",
-        "filename": "split_files/vae/qwen_image_vae.safetensors",
-        "folder": "vae",
-        "name": "qwen_image_vae.safetensors"
-    },
-    {
-        "repo_id": "lightx2v/Qwen-Image-Lightning",
-        "filename": "Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
-        "folder": "loras",
-        "name": "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"
-    }
-]
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Download try-on models for ComfyUI.")
-    parser.add_argument(
-        "--choice",
-        type=int,
-        choices=[1, 2, 3],
-        default=None,
-        help="Model choice: 1=Qwen-Image-Edit, 2=CatVTON (Stable Diffusion), 3=Both"
-    )
-    return parser.parse_args()
-
-def main():
-    args = parse_args()
-    
-    print("=== Virtual Try-On Model Downloader ===")
-    
-    # 1. Handle Hugging Face login
-    hf_token = os.environ.get("HF_TOKEN")
+def _resolve_hf_token() -> Optional[str]:
+    """Retrieve HF_TOKEN from environment or Kaggle Secrets if present."""
+    for env_key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HUB_TOKEN"):
+        val = os.environ.get(env_key)
+        if val and val.strip():
+            return val.strip()
     try:
         from kaggle_secrets import UserSecretsClient
-        user_secrets = UserSecretsClient()
-        hf_token = user_secrets.get_secret("HF_TOKEN")
-        print("Successfully retrieved Hugging Face token from Kaggle Secrets.")
-    except Exception:
-        pass
 
+        client = UserSecretsClient()
+        for secret_key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HUB_TOKEN"):
+            try:
+                val = client.get_secret(secret_key)
+                if val and val.strip():
+                    return val.strip()
+            except Exception:
+                pass
+    except ImportError:
+        pass
+    return None
+
+
+def _default_output_dir() -> Path:
+    if os.path.exists("/kaggle/working"):
+        return Path("/kaggle/working/flux2_models")
+    return Path(__file__).resolve().parent / "flux2_models"
+
+
+def _cleanup_empty_parents(start_path: Path, stop_dir: Path) -> None:
+    parent = start_path.parent
+    while parent != stop_dir and stop_dir in parent.parents:
+        try:
+            if parent.exists() and not any(parent.iterdir()):
+                parent.rmdir()
+            else:
+                break
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def download_variant(variant: str = DEFAULT_VARIANT, base_dir: Optional[Path] = None) -> Path:
+    """Download a FLUX.2 Klein variant (UNet + matching Qwen3 text encoder + VAE)."""
+    if variant not in FLUX2_KLEIN_VARIANTS:
+        raise ValueError(f"Unknown variant '{variant}'. Choose from: {list(FLUX2_KLEIN_VARIANTS.keys())}")
+
+    spec = FLUX2_KLEIN_VARIANTS[variant]
+    target_root = (base_dir or _default_output_dir()).resolve()
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    hf_token = _resolve_hf_token()
     if hf_token:
         try:
             login(token=hf_token)
-            print("Successfully logged into Hugging Face.")
-        except Exception as e:
-            print(f"Hugging Face login failed: {e}. Attempting download without login...")
-    else:
-        print("No HF_TOKEN found. Downloading public models without authentication...")
+            print("Authenticated with Hugging Face token.")
+        except Exception as exc:
+            print(f"Warning: Hugging Face login failed ({exc}); continuing...")
+    elif spec["gated"]:
+        print(
+            f"Warning: Variant '{variant}' uses a gated repo. Set HF_TOKEN (or Kaggle Secret HF_TOKEN) "
+            "after accepting the license on Hugging Face."
+        )
 
-    # 2. Setup download directory
-    if os.path.exists("/kaggle/working"):
-        base_dir = Path("/kaggle/working/qwen_models")
-    else:
-        base_dir = Path("./qwen_models")
-        
-    # 3. Model selection menu
-    choice = args.choice
-    if choice is None:
-        if sys.stdin.isatty():
-            print("\nPlease choose which models to download:")
-            print("1. Qwen-Image-Edit 2509 (Default)")
-            print("2. CatVTON (Stable Diffusion 1.5-based wrapper)")
-            print("3. Both Qwen and CatVTON")
-            try:
-                choice_str = input("Enter choice (1/2/3) [Default: 3]: ").strip()
-                choice = int(choice_str) if choice_str else 3
-            except Exception:
-                choice = 3
-        else:
-            # Non-interactive fallback: download both to ensure both work
-            print("\nNon-interactive mode detected. Defaulting to choice 3 (Download Both).")
-            choice = 3
+    print(f"=== Downloading {variant}: {spec['description']} ===")
+    print(f"Destination directory: {target_root}")
 
-    print(f"\nSelected Option: Choice {choice}")
-    print(f"Target Directory: {base_dir.resolve()}\n")
+    for component_key in ("diffusion", "text_encoder", "vae"):
+        info = spec[component_key]
+        dest_folder = target_root / info["folder"]
+        dest_folder.mkdir(parents=True, exist_ok=True)
+        dest_file = dest_folder / info["name"]
 
-    # 4. Download Qwen models (Choice 1 or 3)
-    if choice in [1, 3]:
-        print("--- Downloading Qwen-Image-Edit Models ---")
-        for model_info in QWEN_MODELS:
-            dest_folder = base_dir / model_info["folder"]
-            dest_folder.mkdir(parents=True, exist_ok=True)
-            dest_file = dest_folder / model_info["name"]
-            
-            print(f"Downloading Qwen: {model_info['name']}")
-            try:
-                if dest_file.exists():
-                    print(f"File already exists at {dest_file}, skipping.")
-                    continue
-                    
-                downloaded_path = hf_hub_download(
-                    repo_id=model_info["repo_id"],
-                    filename=model_info["filename"],
-                    local_dir=str(dest_folder),
-                    local_dir_use_symlinks=False
-                )
-                
-                repo_file_path = dest_folder / model_info["filename"]
-                if repo_file_path.exists() and repo_file_path != dest_file:
-                    repo_file_path.rename(dest_file)
-                    for parent in list(repo_file_path.parents)[:-3]:
-                        try:
-                            if parent.exists() and not any(parent.iterdir()):
-                                parent.rmdir()
-                        except Exception:
-                            pass
-                print(f"Success! Saved to {dest_file}")
-            except Exception as e:
-                print(f"Error downloading {model_info['name']}: {e}")
+        if dest_file.exists():
+            print(f"[skip] Already exists: {dest_file}")
+            continue
 
-    # 5. Download CatVTON models (Choice 2 or 3)
-    if choice in [2, 3]:
-        print("\n--- Downloading CatVTON (Stable Diffusion 1.5) Models ---")
-        catvton_dir = base_dir / "CatVTON"
-        catvton_dir.mkdir(parents=True, exist_ok=True)
-        
-        try:
-            print("Downloading CatVTON repository from risunobushi/catvton_model_lib via snapshot_download...")
-            snapshot_download(
-                repo_id="risunobushi/catvton_model_lib",
-                local_dir=str(catvton_dir),
-                local_dir_use_symlinks=False,
-                token=hf_token
-            )
-            print(f"Success! Saved CatVTON models to {catvton_dir}")
-        except Exception as e:
-            print(f"Error downloading CatVTON models: {e}")
+        print(f"[download] {info['repo_id']} -> {info['filename']} (~{info['size_gb']} GB)")
+        hf_hub_download(
+            repo_id=info["repo_id"],
+            filename=info["filename"],
+            local_dir=str(dest_folder),
+            local_dir_use_symlinks=False,
+            token=hf_token,
+        )
 
-    print("\n=== Download Process Finished ===")
-    print(f"To create a Kaggle dataset, go to your Kaggle Notebook outputs, locate the folder '{base_dir.name}', and click 'Create Dataset'.")
+        downloaded_file = dest_folder / info["filename"]
+        if downloaded_file.exists() and downloaded_file != dest_file:
+            downloaded_file.rename(dest_file)
+            _cleanup_empty_parents(downloaded_file, dest_folder)
+
+        print(f"[ok] Saved to {dest_file}")
+
+    return target_root
+
+
+def parse_args() -> argparse.Namespace:
+    variant_help = " | ".join(f"{k}: {v['description']}" for k, v in FLUX2_KLEIN_VARIANTS.items())
+    parser = argparse.ArgumentParser(description="Download FLUX.2 Klein models for Virtual Try-On.")
+    parser.add_argument(
+        "--variant",
+        type=str,
+        choices=list(FLUX2_KLEIN_VARIANTS.keys()),
+        default=DEFAULT_VARIANT,
+        help=f"FLUX.2 Klein variant to download (default: {DEFAULT_VARIANT}). Options: {variant_help}",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Target directory (default: /kaggle/working/flux2_models on Kaggle or ./flux2_models locally)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    out_dir = download_variant(variant=args.variant, base_dir=args.output_dir)
+    print("\n=== Download Complete ===")
+    print(f"Models stored in: {out_dir}")
+
 
 if __name__ == "__main__":
     main()

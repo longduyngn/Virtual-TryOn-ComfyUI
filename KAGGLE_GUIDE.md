@@ -1,42 +1,47 @@
-# Hướng Dẫn Chạy Virtual Try-On Trên Kaggle (GitHub Clone + FastAPI + Cloudflare)
+# Hướng Dẫn Chạy Virtual Try-On Trên Kaggle (FLUX.2 Klein 4B + FastAPI + Cloudflare)
 
-Tài liệu này hướng dẫn cách chạy quy trình **Virtual Try-On** bằng cách clone trực tiếp repository từ GitHub trên Kaggle, khởi chạy **ComfyUI** cùng **FastAPI REST API** và mở **Cloudflare Tunnel** để gọi API nhận ảnh đầu ra.
+Tài liệu này hướng dẫn cách chạy quy trình **Virtual Try-On không cần mask** bằng họ mô hình **FLUX.2 [klein] 4B** (~10 GB) trên Kaggle qua GitHub clone, kèm **FastAPI REST API** và **Cloudflare Tunnel**.
 
 ---
 
-## 1. Quy Trình Chạy Trên Kaggle
+## 1. File Notebook dùng để đưa lên Kaggle
+
+- Chọn file **`Virtual_TryOn_Kaggle.ipynb`** trong repo `https://github.com/longduyngn/Virtual-TryOn-ComfyUI`.
+- Trên Kaggle, chọn **Create → New Notebook → File → Import Notebook → GitHub**, dán link repo `https://github.com/longduyngn/Virtual-TryOn-ComfyUI` và chọn **`Virtual_TryOn_Kaggle.ipynb`** (hoặc tải file `.ipynb` lên trực tiếp).
+
+---
+
+## 2. Quy Trình Chạy Trên Kaggle
 
 ### Bước 1: Cấu hình Kaggle Notebook
-1. Mở/Import tệp `Virtual_TryOn_Kaggle.ipynb` lên Kaggle.
-2. Ở bảng **Settings** bên phải:
-   - **Accelerator:** Chọn **GPU T4** (hoặc **T4 x2**).
-   - **Internet:** Bật **On**.
-3. Ở mục **Input** -> **Add Input**, thêm Dataset chứa model Qwen-Image-Edit của bạn (ví dụ `duylongngn/qwen-model`).
+Ở bảng **Settings** bên phải:
+- **Accelerator:** Chọn **GPU T4** (hoặc **T4 x2**).
+- **Internet:** Bật **On**.
+- **Input (Tùy chọn):** Nếu bạn đã tạo Kaggle Dataset chứa các file `flux-2-klein-4b-fp8.safetensors`, `qwen_3_4b_fp8_mixed.safetensors`, `flux2-vae.safetensors` thì Add Input vào. Nếu **chưa có Dataset**, script sẽ tự tải bản mặc định `klein-4b-fp8` (~10.0 GB, public không cần token).
 
 ### Bước 2: Chạy các Cell trong Notebook
-1. **Cell 1:** Tự động `git clone` repo từ GitHub vào `/kaggle/working/Virtual-TryOn-ComfyUI`.
-2. **Cell 2 (Tùy chọn):** Chỉ bỏ comment nếu bạn chưa gắn Kaggle Dataset và muốn tải model trực tiếp từ HuggingFace.
-3. **Cell 3:** Chạy `python run_comfyui_kaggle.py`. Script sẽ tự động:
-   - Cài đặt ComfyUI, `ComfyUI-EditUtils` và các thư viện FastAPI.
-   - Quét `/kaggle/input` và tạo symlink các file model.
-   - Khởi động **ComfyUI** (port `8188`) và **FastAPI Server** (port `8000`).
-   - Mở **2 đường truyền Cloudflare Tunnel**:
-     - Link **ComfyUI Web UI** (để chỉnh sửa/xem node trên trình duyệt).
-     - Link **Try-On API URL** (để gọi `POST /tryon` hoặc mở `/docs`).
+1. **Cell 1 (Clone Repo):** Tự động `git clone` repo về `/kaggle/working/Virtual-TryOn-ComfyUI`.
+2. **Cell 2 (Tùy chọn tải trước model):** Chỉ bỏ `#` nếu muốn tải trước biến thể khác (`klein-base-4b-fp8`, `klein-4b`, `klein-base-4b`, `klein-9b-fp8`).
+3. **Cell 3 (Khởi chạy):** Chạy `python run_comfyui_kaggle.py --variant klein-4b-fp8`. Script sẽ tự động:
+   - Clone/cập nhật ComfyUI bản mới nhất (hỗ trợ đầy đủ node FLUX.2).
+   - Quét `/kaggle/input` và symlink tất cả model FLUX.2 Klein tìm thấy.
+   - Copy workflow sạch **`workflows/Flux2_Klein_TryOn_UI.json`** làm giao diện mặc định.
+   - Khởi động **ComfyUI** (port `8188`) + **FastAPI Server** (port `8000`) + **2 Cloudflare Tunnels**.
 
 ---
 
-## 2. Gọi API Nhận Ảnh Kết Quả
+## 3. Gọi API Nhận Ảnh Kết Quả
 
-Sau khi thấy log in ra:
+Khi log in ra:
 ```text
   ComfyUI Web UI : https://xxxx.trycloudflare.com
   Try-On API URL : https://yyyy.trycloudflare.com
   Swagger Docs   : https://yyyy.trycloudflare.com/docs
+  Models Info    : https://yyyy.trycloudflare.com/models
 ```
 
 ### Cách 1: Test trực tiếp trên trình duyệt (Swagger UI)
-Truy cập `https://yyyy.trycloudflare.com/docs` -> chọn `POST /tryon` -> **Try it out** -> upload `person_image` và `garment_image` -> bấm **Execute** để xem và tải ảnh kết quả.
+Mở `https://yyyy.trycloudflare.com/docs` → chọn **`POST /tryon`** → **Try it out** → upload `person_image` và `garment_image` → bấm **Execute**.
 
 ### Cách 2: Gọi bằng `curl`
 ```bash

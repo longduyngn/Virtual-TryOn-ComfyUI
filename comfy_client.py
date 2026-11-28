@@ -1,4 +1,4 @@
-"""Programmatic ComfyUI HTTP client for the Qwen-Image-Edit Virtual Try-On workflow."""
+"""Programmatic ComfyUI HTTP client for the FLUX.2 [klein] Virtual Try-On workflow."""
 
 import copy
 import json
@@ -9,11 +9,13 @@ from typing import Any, Optional
 
 import requests
 
-DEFAULT_WORKFLOW_PATH = Path(__file__).resolve().parent / "workflows" / "tryon_api_workflow.json"
+from model_registry import resolve_pair
+
+DEFAULT_WORKFLOW_PATH = Path(__file__).resolve().parent / "workflows" / "flux2_klein_tryon_api.json"
 
 
 class ComfyTryOnClient:
-    """Client for submitting Virtual Try-On jobs to a running ComfyUI server."""
+    """Client for submitting FLUX.2 Klein Virtual Try-On jobs to a running ComfyUI server."""
 
     def __init__(
         self,
@@ -34,6 +36,47 @@ class ComfyTryOnClient:
             return resp.status_code == 200
         except requests.RequestException:
             return False
+
+    def _extract_combo_options(self, node_schema: dict[str, Any], field_name: str) -> list[str]:
+        required = node_schema.get("input", {}).get("required", {})
+        field = required.get(field_name)
+        if isinstance(field, list) and field and isinstance(field[0], list):
+            return [str(x) for x in field[0]]
+        return []
+
+    def get_installed_models(self, timeout: float = 10.0) -> dict[str, list[str]]:
+        """Query ComfyUI /object_info for installed UNets, text encoders, and VAEs."""
+        nodes_to_query = [
+            ("UNETLoader", "unet_name", "diffusion_models"),
+            ("CLIPLoader", "clip_name", "text_encoders"),
+            ("VAELoader", "vae_name", "vae"),
+        ]
+        result: dict[str, list[str]] = {
+            "diffusion_models": [],
+            "text_encoders": [],
+            "vae": [],
+        }
+
+        try:
+            for node_name, field_name, out_key in nodes_to_query:
+                resp = requests.get(f"{self.base_url}/object_info/{node_name}", timeout=timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if node_name in data:
+                        result[out_key] = self._extract_combo_options(data[node_name], field_name)
+
+            if all(result.values()):
+                return result
+
+            full_resp = requests.get(f"{self.base_url}/object_info", timeout=timeout)
+            full_resp.raise_for_status()
+            full_info = full_resp.json()
+            for node_name, field_name, out_key in nodes_to_query:
+                if not result[out_key] and node_name in full_info:
+                    result[out_key] = self._extract_combo_options(full_info[node_name], field_name)
+            return result
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Failed to query ComfyUI installed models: {exc}") from exc
 
     def upload_image_bytes(
         self,
@@ -119,43 +162,83 @@ class ComfyTryOnClient:
         garment_filename: str,
         garment_detail_bytes: Optional[bytes] = None,
         garment_detail_filename: Optional[str] = None,
+        variant: Optional[str] = None,
         prompt: Optional[str] = None,
         negative_prompt: Optional[str] = None,
-        steps: int = 4,
+        steps: Optional[int] = None,
         seed: int = -1,
-        cfg: float = 1.0,
-        denoise: float = 1.0,
+        cfg: Optional[float] = None,
+        megapixels: float = 1.0,
         timeout: int = 300,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Execute end-to-end virtual try-on and return (png_bytes, metadata)."""
+        """Execute end-to-end FLUX.2 Klein virtual try-on and return (png_bytes, metadata)."""
         start_time = time.time()
+
+        installed = self.get_installed_models()
+        pair = resolve_pair(
+            available_unets=installed["diffusion_models"],
+            available_clips=installed["text_encoders"],
+            available_vaes=installed["vae"],
+            requested_variant=variant,
+        )
+
+        actual_steps = steps if steps is not None else pair["default_steps"]
+        actual_cfg = cfg if cfg is not None else pair["default_cfg"]
         resolved_seed = random.randint(0, 2**32 - 1) if seed < 0 else seed
 
         person_name = self.upload_image_bytes(person_bytes, person_filename)
         garment_name = self.upload_image_bytes(garment_bytes, garment_filename)
+
+        workflow = copy.deepcopy(self._base_workflow)
+        workflow["10"]["inputs"]["unet_name"] = pair["unet_name"]
+        workflow["11"]["inputs"]["clip_name"] = pair["clip_name"]
+        workflow["12"]["inputs"]["vae_name"] = pair["vae_name"]
+
+        workflow["20"]["inputs"]["image"] = person_name
+        workflow["21"]["inputs"]["megapixels"] = megapixels
+        workflow["24"]["inputs"]["image"] = garment_name
+        workflow["25"]["inputs"]["megapixels"] = megapixels
+
+        if prompt is not None:
+            workflow["30"]["inputs"]["text"] = prompt
+        if negative_prompt is not None:
+            workflow["31"]["inputs"]["text"] = negative_prompt
+
         if garment_detail_bytes is not None:
             detail_name = self.upload_image_bytes(
                 garment_detail_bytes,
                 garment_detail_filename or "garment_detail.png",
             )
-        else:
-            detail_name = garment_name
+            workflow["27"] = {"class_type": "LoadImage", "inputs": {"image": detail_name}}
+            workflow["28"] = {
+                "class_type": "ImageScaleToTotalPixels",
+                "inputs": {
+                    "image": ["27", 0],
+                    "upscale_method": "lanczos",
+                    "megapixels": megapixels,
+                    "resolution_steps": 16,
+                },
+            }
+            workflow["29"] = {
+                "class_type": "VAEEncode",
+                "inputs": {"pixels": ["28", 0], "vae": ["12", 0]},
+            }
+            workflow["36"] = {
+                "class_type": "ReferenceLatent",
+                "inputs": {"conditioning": ["33", 0], "latent": ["29", 0]},
+            }
+            workflow["37"] = {
+                "class_type": "ReferenceLatent",
+                "inputs": {"conditioning": ["35", 0], "latent": ["29", 0]},
+            }
+            workflow["44"]["inputs"]["positive"] = ["36", 0]
+            workflow["44"]["inputs"]["negative"] = ["37", 0]
+            if prompt is None:
+                workflow["30"]["inputs"]["text"] += " Use image 3 as close-up garment detail reference."
 
-        workflow = copy.deepcopy(self._base_workflow)
-        workflow["78"]["inputs"]["image"] = person_name
-        workflow["120"]["inputs"]["image"] = garment_name
-        workflow["121"]["inputs"]["image"] = detail_name
-
-        if prompt:
-            workflow["111"]["inputs"]["prompt"] = prompt
-        if negative_prompt:
-            workflow["110"]["inputs"]["prompt"] = negative_prompt
-
-        sampler_inputs = workflow["3"]["inputs"]
-        sampler_inputs["seed"] = resolved_seed
-        sampler_inputs["steps"] = steps
-        sampler_inputs["cfg"] = cfg
-        sampler_inputs["denoise"] = denoise
+        workflow["40"]["inputs"]["noise_seed"] = resolved_seed
+        workflow["42"]["inputs"]["steps"] = actual_steps
+        workflow["44"]["inputs"]["cfg"] = actual_cfg
 
         prompt_id = self.submit_prompt(workflow)
         history = self.wait_for_result(prompt_id, timeout=timeout)
@@ -172,8 +255,13 @@ class ComfyTryOnClient:
                 elapsed = round(time.time() - start_time, 2)
                 return img_bytes, {
                     "prompt_id": prompt_id,
+                    "variant": pair["variant"],
+                    "variant_unet": pair["unet_name"],
+                    "text_encoder": pair["clip_name"],
+                    "vae": pair["vae_name"],
+                    "steps": actual_steps,
+                    "cfg": actual_cfg,
                     "seed": resolved_seed,
-                    "steps": steps,
                     "elapsed_seconds": elapsed,
                     "filename": img_meta["filename"],
                 }
